@@ -1,0 +1,864 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Action Painting</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='14' fill='%23f1e8d6'/><g fill='%232f4fb0'><circle cx='30' cy='33' r='15'/><circle cx='19' cy='24' r='8'/><circle cx='42' cy='22' r='7'/><circle cx='44' cy='44' r='8'/><path d='M30 33 L58 12 L34 38Z'/><circle cx='58' cy='12' r='3'/></g><circle cx='12' cy='50' r='4' fill='%23c8382a'/><circle cx='51' cy='55' r='2.5' fill='%231c1814'/><circle cx='26' cy='30' r='3.4' fill='%23fff'/><circle cx='37' cy='30' r='3.4' fill='%23fff'/><circle cx='27' cy='31' r='1.7' fill='%231c1814'/><circle cx='38' cy='31' r='1.7' fill='%231c1814'/></svg>">
+<meta name="theme-color" content="#241e19">
+<style>
+  html, body { margin: 0; height: 100%; background: #241e19; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: none;
+           user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/*
+  ACTION PAINTING
+  A flail brawler where the fight is the brush. Move the pointer to drag a weight on an elastic
+  cord; hit pigment creatures fast enough and they burst onto the paper. Survive eight layers and
+  the mess you made gets framed.
+
+  Layout of this file:
+    1. helpers + constants      4. flail physics        7. paint layer (splats, brush strokes)
+    2. canvas / paper / resize  5. enemies + waves      8. rendering
+    3. input                    6. hits, kills, hurt    9. audio (procedural jazz trio + sfx), main loop
+*/
+(() => {
+'use strict';
+
+// ───────────────────────────── 1. helpers + constants ─────────────────────────────
+const TAU = Math.PI * 2;
+const rand = (a = 1, b) => b === undefined ? Math.random() * a : a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const pick = a => a[(Math.random() * a.length) | 0];
+const hsl = (p, dl = 0) => `hsl(${p[0]},${p[1]}%,${clamp(p[2] + dl, 12, 78)}%)`;
+const fmt = n => Math.round(n).toLocaleString('en-AU');
+
+const PAPER = '#f1e8d6', INK = '#1c1814';
+const SERIF = "'Iowan Old Style','Palatino Linotype',Palatino,'Book Antiqua',Georgia,serif";
+const F = (px, style = 'italic') => `${style} ${px}px ${SERIF}`;
+
+// One pigment per layer; the last layer uses all of them.
+const PIG = [[224, 64, 40], [8, 76, 52], [40, 84, 50], [162, 62, 33], [334, 64, 50], [190, 74, 40], [268, 46, 46]];
+const NAMES = ['Ultramarine', 'Vermilion', 'Yellow Ochre', 'Viridian', 'Rose Madder', 'Cobalt Teal', 'Violet', 'Everything at Once'];
+const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII'];
+const HINTS = [
+  'Swing the weight. It only bursts them when it is moving fast.',
+  'A dashed line means a darter is about to lunge.',
+  'Lumpy ones split into three.',
+  'Big ones take three hits.',
+];
+
+const DRIFT = 0, DART = 1, SPLIT = 2, BRUTE = 3, MINI = 4;
+const E_R   = [14, 13, 22, 36, 9];
+const E_HP  = [1, 1, 1, 3, 1];
+const E_VAL = [10, 25, 20, 60, 5];
+// n = how many of [drifters, darters, splitters, brutes]; gap = seconds between spawns; cap = max alive
+const WAVES = [
+  { n: [10, 0, 0, 0], gap: 0.95, cap: 6 },
+  { n: [14, 3, 0, 0], gap: 0.80, cap: 8 },
+  { n: [12, 2, 4, 0], gap: 0.75, cap: 9 },
+  { n: [14, 4, 0, 2], gap: 0.70, cap: 10 },
+  { n: [16, 5, 6, 0], gap: 0.62, cap: 11 },
+  { n: [14, 6, 3, 4], gap: 0.60, cap: 11 },
+  { n: [18, 6, 7, 3], gap: 0.54, cap: 12 },
+  { n: [24, 7, 8, 4], gap: 0.46, cap: 14 },
+];
+
+// Flail tuning (see stepFlail for what each part does).
+const BALL_R = 16, ROPE = 48, SPRING = 240, SPRING3 = 0.024, RDAMP = 10, DRAG = 1.5, ASSIST = 900, MAXV = 2400;
+const KILL_V = 460;          // the weight only bursts things above this speed
+const STEP = 1 / 120;        // fixed physics step
+
+// ───────────────────────────── 2. canvas / paper / resize ─────────────────────────────
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let paint = document.createElement('canvas'), pctx = paint.getContext('2d');   // paper + everything painted on it
+let W = 1280, H = 720, S = 1, DPR = 1, paperReady = false;
+
+function drawPaper(c, w, h) {
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
+  c.fillStyle = PAPER; c.fillRect(0, 0, w, h);
+  const n = Math.floor(w * h / 260);                       // grain
+  for (let i = 0; i < n; i++) {
+    c.fillStyle = Math.random() < 0.5 ? 'rgba(90,60,20,0.04)' : 'rgba(255,255,255,0.07)';
+    c.fillRect(rand(w), rand(h), rand(1, 2.6), rand(1, 2.6));
+  }
+  c.strokeStyle = 'rgba(110,80,40,0.055)'; c.lineWidth = 1; // fibres
+  c.beginPath();
+  for (let i = 0, m = w * h / 9000; i < m; i++) {
+    const x = rand(w), y = rand(h), a = rand(TAU), l = rand(6, 24);
+    c.moveTo(x, y); c.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l);
+  }
+  c.stroke();
+}
+
+function resize() {
+  const cw = Math.max(200, window.innerWidth), ch = Math.max(200, window.innerHeight);
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  if (cw * ch * DPR * DPR > 5e6) DPR = Math.sqrt(5e6 / (cw * ch));
+  const oldW = W, oldH = H;
+  // Logical area is constant (same as 1280x720) whatever the window shape, so enemy density stays fair.
+  S = Math.sqrt(cw * ch / (1280 * 720));
+  W = cw / S; H = ch / S;
+  cv.width = Math.round(cw * DPR); cv.height = Math.round(ch * DPR);
+  const np = document.createElement('canvas'); np.width = cv.width; np.height = cv.height;
+  const nctx = np.getContext('2d');
+  if (paperReady) nctx.drawImage(paint, 0, 0, np.width, np.height); else drawPaper(nctx, np.width, np.height);
+  paint = np; pctx = nctx; paperReady = true;
+  pctx.setTransform(S * DPR, 0, 0, S * DPR, 0, 0);
+  const sx = W / oldW, sy = H / oldH;
+  if (sx !== 1 || sy !== 1) {
+    const sc = o => { o.x *= sx; o.y *= sy; };
+    [core, ball, ptr].forEach(sc); enemies.forEach(sc); parts.forEach(sc); hist.forEach(sc);
+    if (stroke) stroke.pts.forEach(sc);
+  }
+}
+
+// ───────────────────────────── state ─────────────────────────────
+const ptr  = { x: 640, y: 420 };
+const core = { x: 640, y: 420, inv: 0 };
+const handV = { x: 0, y: 0 };       // smoothed hand velocity, for the spin assist
+const ball = { x: 640, y: 500, vx: 0, vy: 0, speed: 0, paint: 0, color: INK, pulse: 0 };
+let hist = [];                       // recent ball positions for the motion streak
+let enemies = [], parts = [], floats = [], rings = [];
+let stroke = null;                   // brush stroke currently being dragged by the weight
+let state = 'title';                 // 'title' | 'play' | 'end'
+let paused = false;
+let wave = 0, phase = 'intro', phaseT = 0, queue = [], spawnT = 0;
+let lives = 3, lifePop = 0, gainPop = 0, score = 0, best = 0, combo = 0, comboT = 0, comboPop = 0, totalKills = 0;
+let hitstop = 0, slow = 0, trauma = 0, kickX = 0, kickY = 0, clock = 0;
+let endWin = false, endT = 0, endTitle = '', newBest = false;
+try { best = +localStorage.getItem('actionpainting.best') || 0; } catch (e) {}
+
+// ───────────────────────────── 3. input ─────────────────────────────
+let touchId = null, tlx = 0, tly = 0;
+function setPtr(x, y) { ptr.x = clamp(x, 14, W - 14); ptr.y = clamp(y, 14, H - 14); }
+
+window.addEventListener('pointerdown', e => {
+  initAudio();
+  if (e.pointerType === 'touch') { touchId = e.pointerId; tlx = e.clientX; tly = e.clientY; }
+  else setPtr(e.clientX / S, e.clientY / S);
+  press();
+});
+window.addEventListener('pointermove', e => {
+  if (e.pointerType === 'touch') {
+    // Touch is relative (like a trackpad) so your finger never covers the hand.
+    if (e.pointerId !== touchId) return;
+    setPtr(ptr.x + (e.clientX - tlx) / S * 1.35, ptr.y + (e.clientY - tly) / S * 1.35);
+    tlx = e.clientX; tly = e.clientY;
+  } else setPtr(e.clientX / S, e.clientY / S);
+});
+window.addEventListener('pointerup', e => { if (e.pointerId === touchId) touchId = null; });
+window.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  if (k === 'm') { muted = !muted; if (AC) master.gain.setTargetAtTime(muted ? 0 : 0.85, AC.currentTime, 0.02); }
+  else if (k === 'p' || k === 'escape') { if (state === 'play') setPaused(!paused); }
+  else if (k === ' ' || k === 'enter') { e.preventDefault(); initAudio(); press(); }
+});
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play') setPaused(true); });
+window.addEventListener('blur', () => { if (state === 'play') setPaused(true); });
+window.addEventListener('resize', resize);
+
+function setPaused(p) { paused = p; cv.style.cursor = p ? 'default' : 'none'; if (p) whoosh(0); }
+function press() {
+  if (paused) { setPaused(false); return; }
+  if (state === 'title' || (state === 'end' && endT > 1.2)) startGame();
+}
+
+// ───────────────────────────── game flow ─────────────────────────────
+function startGame() {
+  drawPaper(pctx, paint.width, paint.height);
+  pctx.setTransform(S * DPR, 0, 0, S * DPR, 0, 0);
+  stroke = null; ball.paint = 0;
+  enemies = []; parts = []; floats = []; rings = [];
+  lives = 3; lifePop = 0; gainPop = 0; score = 0; combo = 0; comboT = 0; totalKills = 0;
+  hitstop = 0; slow = 0; trauma = 0; core.inv = 0;
+  state = 'play'; cv.style.cursor = 'none';
+  startWave(0);
+  musicOn = true; beatIdx = 0; nextBeat = 0;
+}
+
+function startWave(i) {
+  wave = i; phase = 'intro'; phaseT = 2.3; spawnT = 0;
+  if (i > 0) wash();
+  queue = [];
+  WAVES[i].n.forEach((count, type) => { for (let k = 0; k < count; k++) queue.push(type); });
+  for (let k = queue.length - 1; k > 0; k--) { const j = (Math.random() * (k + 1)) | 0; [queue[k], queue[j]] = [queue[j], queue[k]]; }
+  // queue is popped from the end: make sure each layer opens with a few plain drifters
+  for (let k = queue.length - 1, need = 3; k >= 0 && need > 0; k--, need--) {
+    if (queue[k] !== DRIFT) { const j = queue.indexOf(DRIFT); if (j >= 0 && j < k) { queue[j] = queue[k]; queue[k] = DRIFT; } }
+  }
+}
+
+function endGame(win) {
+  state = 'end'; endWin = win; endT = 0; musicOn = false;
+  commitStroke(); ball.paint = 0; whoosh(0);
+  newBest = score > best;
+  if (newBest) { best = score; try { localStorage.setItem('actionpainting.best', String(best)); } catch (e) {} }
+  endTitle = win ? `${pick(['Improvisation', 'Composition', 'Convergence', 'Rhythm', 'Number'])} No. ${1 + ((Math.random() * 98) | 0)}` : 'Unfinished Work';
+  cv.style.cursor = 'default';
+  win ? sfxWin() : sfxLose();
+}
+
+// ───────────────────────────── 4. flail physics ─────────────────────────────
+function stepFlail(dt) {
+  // The hand chases the pointer: near-instant, but speed-capped so the cord can't be teleported.
+  const k = 1 - Math.exp(-28 * dt), pcx = core.x, pcy = core.y;
+  let dx = (ptr.x - core.x) * k, dy = (ptr.y - core.y) * k;
+  const d = Math.hypot(dx, dy), maxd = 2000 * dt;
+  if (d > maxd) { dx *= maxd / d; dy *= maxd / d; }
+  core.x += dx; core.y += dy;
+
+  // The cord is a two-sided spring around its rest length (so the weight can never sit dead on the
+  // hand), stiffening with stretch so reach and speed top out instead of running away. Damping acts
+  // along the cord only, which is what makes it read as a rope with some give rather than a bungee.
+  const cvx = (core.x - pcx) / dt, cvy = (core.y - pcy) / dt;
+  const rx = core.x - ball.x, ry = core.y - ball.y, dist = Math.hypot(rx, ry) || 1e-6;
+  const stretch = dist - ROPE, ux = rx / dist, uy = ry / dist;
+  const closing = (ball.vx - cvx) * ux + (ball.vy - cvy) * uy;
+  const pull = stretch > 0
+    ? Math.max(0, SPRING * stretch + SPRING3 * stretch * stretch * stretch - RDAMP * closing)
+    : Math.min(0, SPRING * stretch - RDAMP * closing);
+  ball.vx += ux * pull * dt; ball.vy += uy * pull * dt;
+
+  // Spin assist. Pure physics has a dead state: circle the hand in small tight loops and the weight
+  // just jitters instead of spinning up. So whenever the hand's path is curving, the weight gets a
+  // small tangential push in the same rotational sense. Capped, so big swings are still all physics.
+  const sk = 1 - Math.exp(-15 * dt), pvx = handV.x, pvy = handV.y;
+  handV.x += (cvx - handV.x) * sk; handV.y += (cvy - handV.y) * sk;
+  const hs = Math.hypot(handV.x, handV.y);
+  if (hs > 20) {
+    const curve = (pvx * handV.y - pvy * handV.x) / (hs * dt);          // centripetal accel of the hand, signed
+    const push = clamp(curve, -ASSIST, ASSIST) * dt;
+    ball.vx += uy * push; ball.vy -= ux * push;
+  }
+  const damp = Math.exp(-DRAG * dt);
+  ball.vx *= damp; ball.vy *= damp;
+  let sp = Math.hypot(ball.vx, ball.vy);
+  if (sp > MAXV) { ball.vx *= MAXV / sp; ball.vy *= MAXV / sp; sp = MAXV; }
+  ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+  ball.speed = sp;
+  hist.unshift({ x: ball.x, y: ball.y }); if (hist.length > 12) hist.pop();
+  extendStroke();
+}
+
+// ───────────────────────────── 5. enemies + waves ─────────────────────────────
+function mkEnemy(type, x, y) {
+  const p = wave < 7 ? PIG[wave] : pick(PIG);
+  return {
+    type, x, y, r: E_R[type], hp: E_HP[type], color: hsl(p, rand(-7, 7)),
+    sp: type === DRIFT ? rand(72, 98) + wave * 2 : type === DART ? 125 : type === SPLIT ? 62 : type === BRUTE ? 46 : rand(100, 118),
+    t: 0, ph: rand(TAU), kx: 0, ky: 0, fx: 1, fy: 0, hitCd: 0, flash: 0, stun: 0, spawnInv: 0,
+    st: 'seek', stT: 0, ax: 1, ay: 0, dead: false,
+  };
+}
+
+function spawnEdge(type) {
+  let x, y, tries = 0;
+  do {
+    const side = (Math.random() * 4) | 0, m = 50;
+    if (side === 0) { x = rand(W); y = -m; } else if (side === 1) { x = W + m; y = rand(H); }
+    else if (side === 2) { x = rand(W); y = H + m; } else { x = -m; y = rand(H); }
+  } while (Math.hypot(x - core.x, y - core.y) < 380 && ++tries < 10);
+  enemies.push(mkEnemy(type, x, y));
+}
+
+function updateEnemy(e, dt) {
+  e.t += dt; e.hitCd -= dt; e.flash -= dt; e.spawnInv -= dt;
+  const dx = core.x - e.x, dy = core.y - e.y, d = Math.hypot(dx, dy) || 1, ux = dx / d, uy = dy / d;
+  let mx = 0, my = 0, face = true;
+  if (e.stun > 0) { e.stun -= dt; if (e.type === DART && e.st !== 'seek') { e.st = 'rest'; e.stT = 0.4; } }
+  else if (e.type === DART) {
+    // seek -> aim (telegraph, locks direction for the last 0.2s) -> dash -> rest
+    if (e.st === 'seek') {
+      mx = ux * e.sp; my = uy * e.sp;
+      if (d < 330 && e.x > 30 && e.y > 30 && e.x < W - 30 && e.y < H - 30) { e.st = 'aim'; e.stT = 0.75; e.ax = ux; e.ay = uy; }
+    } else if (e.st === 'aim') {
+      e.stT -= dt;
+      if (e.stT > 0.2) { e.ax = ux; e.ay = uy; } else face = false;
+      if (e.stT <= 0) { e.st = 'dash'; e.stT = 0.55; sfxDash(); }
+    } else if (e.st === 'dash') {
+      face = false; mx = e.ax * 780; my = e.ay * 780; e.stT -= dt;
+      if (e.stT <= 0 || e.x < -40 || e.y < -40 || e.x > W + 40 || e.y > H + 40) { e.st = 'rest'; e.stT = 0.8; }
+    } else { face = false; e.stT -= dt; if (e.stT <= 0) e.st = 'seek'; }
+  } else {
+    // everyone else walks at the hand, with a little sideways weave so a crowd doesn't look like a conga line
+    const wv = e.type === BRUTE ? 0 : Math.sin(e.t * (e.type === MINI ? 5 : 2.2) + e.ph) * (e.type === MINI ? 0.45 : 0.4);
+    mx = (ux - uy * wv) * e.sp; my = (uy + ux * wv) * e.sp;
+  }
+  if (face) { e.fx += (ux - e.fx) * Math.min(1, 10 * dt); e.fy += (uy - e.fy) * Math.min(1, 10 * dt); }
+  const kd = Math.exp(-4.5 * dt); e.kx *= kd; e.ky *= kd;
+  e.x += (mx + e.kx) * dt; e.y += (my + e.ky) * dt;
+}
+
+function separate() {
+  for (let i = 0; i < enemies.length; i++) {
+    const a = enemies[i]; if (a.st === 'dash') continue;
+    for (let j = i + 1; j < enemies.length; j++) {
+      const b = enemies[j]; if (b.st === 'dash') continue;
+      const dx = b.x - a.x, dy = b.y - a.y, rr = (a.r + b.r) * 0.95, d2 = dx * dx + dy * dy;
+      if (d2 >= rr * rr || d2 === 0) continue;
+      const d = Math.sqrt(d2), push = (rr - d) * 0.5, wa = b.r / (a.r + b.r), wb = 1 - wa;   // big ones shove small ones
+      a.x -= dx / d * push * wa * 2; a.y -= dy / d * push * wa * 2;
+      b.x += dx / d * push * wb * 2; b.y += dy / d * push * wb * 2;
+    }
+  }
+}
+
+// ───────────────────────────── 6. hits, kills, hurt ─────────────────────────────
+function ballHits() {
+  for (let i = 0, n = enemies.length; i < n; i++) {
+    const e = enemies[i];
+    if (e.dead || e.hitCd > 0 || e.spawnInv > 0) continue;
+    const dx = e.x - ball.x, dy = e.y - ball.y, rr = e.r + BALL_R, d2 = dx * dx + dy * dy;
+    if (d2 > rr * rr) continue;
+    const d = Math.sqrt(d2) || 1, nx = dx / d, ny = dy / d, sp = ball.speed;
+    const vn = ball.vx * nx + ball.vy * ny;
+    if (sp >= KILL_V) {
+      const hx = ball.vx / sp, hy = ball.vy / sp;
+      if (--e.hp <= 0) {
+        kill(e, hx, hy);
+        ball.vx *= 0.86; ball.vy *= 0.86;
+      } else {
+        // Brute soaks the hit: it gets shoved and chipped, the weight rebounds.
+        e.kx += hx * 460; e.ky += hy * 460; e.flash = 0.1; e.hitCd = 0.25; e.stun = 0.3; e.r -= 5;
+        if (vn > 0) { ball.vx -= 1.5 * vn * nx; ball.vy -= 1.5 * vn * ny; }
+        ball.vx *= 0.7; ball.vy *= 0.7; ball.pulse = 1;
+        stampSplat(e.x - nx * e.r * 0.6, e.y - ny * e.r * 0.6, hx, hy, 11, e.color);
+        droplets(e.x, e.y, hx, hy, 8, e.color, sp);
+        hitstop = Math.min(hitstop + 0.05, 0.14); trauma = Math.min(1, trauma + 0.35); kickX += hx * 7; kickY += hy * 7;
+        sfxThunk();
+      }
+    } else {
+      // Too slow: the weight just bumps them.
+      e.kx += nx * 90 + ball.vx * 0.25; e.ky += ny * 90 + ball.vy * 0.25; e.hitCd = 0.2;
+      if (vn > 0) { ball.vx -= 1.3 * vn * nx; ball.vy -= 1.3 * vn * ny; }
+      if (sp > 120) sfxTick();
+    }
+    ball.speed = Math.hypot(ball.vx, ball.vy);
+  }
+}
+
+function kill(e, hx, hy) {
+  e.dead = true;
+  combo = comboT > 0 ? combo + 1 : 1; comboT = 1.7; comboPop = 1;
+  const pts = E_VAL[e.type] * Math.min(combo, 10);
+  score += pts; totalKills++;
+  const big = e.type === BRUTE ? 2.2 : e.type === SPLIT ? 1.5 : e.type === MINI ? 0.7 : 1;
+  floats.push({ x: e.x, y: e.y - e.r, str: '+' + pts, life: 0.75, max: 0.75, size: 15 + Math.min(combo, 10) * 1.2 });
+  stampSplat(e.x, e.y, hx, hy, E_R[e.type] * 1.25, e.color);
+  droplets(e.x, e.y, hx, hy, Math.round(11 * big), e.color, ball.speed);
+  hitstop = Math.min(hitstop + 0.035 * big, 0.1);
+  trauma = Math.min(1, trauma + 0.2 * big);
+  kickX += hx * 6 * big; kickY += hy * 6 * big;
+  ball.pulse = 1;
+  loadPaint(e.color, 1);
+  sfxKill(combo, big);
+  if (e.type === SPLIT) {
+    const base = Math.atan2(e.y - core.y, e.x - core.x);       // scatter away from the hand, never into it
+    for (let k = 0; k < 3; k++) {
+      const a = base + (k - 1) * 0.85 + rand(-0.2, 0.2), m = mkEnemy(MINI, e.x + Math.cos(a) * 8, e.y + Math.sin(a) * 8);
+      m.color = e.color; m.kx = Math.cos(a) * 520; m.ky = Math.sin(a) * 520; m.spawnInv = 0.35; m.stun = 0.35;
+      enemies.push(m);
+    }
+  } else if (!queue.length && !enemies.some(o => !o.dead)) slow = 0.5;   // last one of the layer: savour it
+}
+
+function hurt() {
+  lives--; lifePop = 1; core.inv = 1.7; combo = 0; comboT = 0;
+  // Shockwave: clears breathing room so one mistake doesn't chain into three.
+  for (const e of enemies) {
+    const dx = e.x - core.x, dy = e.y - core.y, d = Math.hypot(dx, dy) || 1;
+    if (d < 420) { const f = 760 * (1 - d / 520); e.kx += dx / d * f; e.ky += dy / d * f; e.stun = 0.7; }
+  }
+  rings.push({ x: core.x, y: core.y, r: 10, max: 420, life: 0.5, t: 0 });
+  stampSplat(core.x, core.y, rand(-1, 1), rand(-1, 1), 20, INK);   // your mistakes go on the painting too
+  droplets(core.x, core.y, 0, 0, 14, INK, 700);
+  hitstop = 0.16; trauma = 1;
+  sfxHurt();
+  if (lives <= 0) endGame(false);
+}
+
+// ───────────────────────────── 7. paint layer ─────────────────────────────
+// Everything here draws onto the paper canvas. Paint is near-opaque (gouache, not ink) so 300 kills
+// layer into colour instead of multiplying down to mud, and each new layer starts with a thin wash
+// of paper colour so older paint recedes: it keeps the fight readable and gives the result depth.
+function wash() {
+  commitStroke();
+  pctx.globalAlpha = 0.17; pctx.fillStyle = PAPER; pctx.fillRect(0, 0, W, H); pctx.globalAlpha = 1;
+}
+function stampSplat(x, y, dx, dy, r, color) {
+  const c = pctx;
+  c.globalAlpha = 0.9; c.fillStyle = color;
+  c.beginPath();
+  for (let i = 0, n = 5 + ((r / 5) | 0); i < n; i++) {                 // lumpy central blot
+    const a = rand(TAU), d = rand(r * 0.55), rr = r * rand(0.35, 0.72);
+    const cx = x + Math.cos(a) * d, cy = y + Math.sin(a) * d;
+    c.moveTo(cx + rr, cy); c.arc(cx, cy, rr, 0, TAU);
+  }
+  const base = Math.atan2(dy, dx);
+  for (let i = 0, n = 7 + ((Math.random() * 7) | 0); i < n; i++) {     // tapered streaks, thrown mostly along the hit
+    const a = base + (Math.random() - 0.5) * (Math.random() < 0.75 ? 1.3 : TAU);
+    const len = r * rand(1.3, 3.8), w = r * rand(0.08, 0.2), ca = Math.cos(a), sa = Math.sin(a);
+    const tx = x + ca * len, ty = y + sa * len, tr = w * rand(0.8, 1.9);
+    // same winding as the arcs, so overlaps union instead of punching holes
+    c.moveTo(x + sa * w, y - ca * w); c.lineTo(tx, ty); c.lineTo(x - sa * w, y + ca * w); c.closePath();
+    c.moveTo(tx + tr, ty); c.arc(tx, ty, tr, 0, TAU);
+  }
+  c.fill();
+  c.globalAlpha = 1;
+}
+
+function droplets(x, y, dx, dy, n, color, speed) {
+  const base = Math.atan2(dy, dx), omni = dx === 0 && dy === 0;
+  for (let i = 0; i < n; i++) {
+    const a = omni ? rand(TAU) : base + (Math.random() - 0.5) * (Math.random() < 0.7 ? 1.5 : TAU);
+    const v = rand(0.15, 0.75) * clamp(speed, 400, 1500);
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, r: rand(1.5, 5), color, life: rand(0.12, 0.38) });
+  }
+}
+
+function landDroplet(p) {
+  const c = pctx, a = Math.atan2(p.vy, p.vx), sp = Math.hypot(p.vx, p.vy);
+  c.globalAlpha = 0.9; c.fillStyle = p.color;
+  c.beginPath(); c.ellipse(p.x, p.y, p.r * (1 + sp / 600), p.r, a, 0, TAU); c.fill();
+  c.globalAlpha = 1;
+}
+
+// After a kill the weight is loaded with that pigment and drags a tapering brush stroke until it runs dry.
+function loadPaint(color, amt) {
+  commitStroke();
+  ball.color = color; ball.paint = amt;
+  stroke = { color, pts: [{ x: ball.x, y: ball.y, w: strokeW() }] };
+}
+// width follows how much paint is left; a new stroke tapers in over its first few points, like a brush touching down
+const strokeW = full => (1.2 + 8.5 * Math.pow(Math.max(ball.paint, 0), 0.7)) * (full ? 1 : stroke ? Math.min(1, 0.3 + stroke.pts.length * 0.24) : 0.3);
+function extendStroke() {
+  if (!stroke) return;
+  const last = stroke.pts[stroke.pts.length - 1], seg = Math.hypot(ball.x - last.x, ball.y - last.y);
+  if (seg < 4) return;
+  ball.paint -= seg / 540;
+  stroke.pts.push({ x: ball.x, y: ball.y, w: strokeW() });
+  if (ball.paint <= 0) { ball.paint = 0; commitStroke(); }
+  else if (stroke.pts.length > 240) { const c = stroke.color, p = ball.paint; commitStroke(); ball.paint = p; stroke = { color: c, pts: [{ x: ball.x, y: ball.y, w: strokeW(true) }] }; }
+}
+function ribbonPath(c, pts) {
+  const n = pts.length; if (n < 2) return false;
+  const L = [], R = [];
+  for (let i = 0; i < n; i++) {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(n - 1, i + 1)];
+    let tx = b.x - a.x, ty = b.y - a.y; const l = Math.hypot(tx, ty) || 1; tx /= l; ty /= l;
+    const p = pts[i]; L.push(p.x - ty * p.w, p.y + tx * p.w); R.push(p.x + ty * p.w, p.y - tx * p.w);
+  }
+  c.beginPath(); c.moveTo(L[0], L[1]);
+  for (let i = 1; i < n; i++) c.lineTo(L[i * 2], L[i * 2 + 1]);
+  for (let i = n - 1; i >= 0; i--) c.lineTo(R[i * 2], R[i * 2 + 1]);
+  c.closePath(); return true;
+}
+function drawStroke(c) {
+  if (!stroke || !ribbonPath(c, stroke.pts)) return;
+  c.globalAlpha = stroke.color === INK ? 0.3 : 0.5; c.fillStyle = stroke.color;
+  c.fill();
+  c.globalAlpha = 1;
+}
+function commitStroke() { if (stroke) { drawStroke(pctx); stroke = null; } }
+
+// ───────────────────────────── update ─────────────────────────────
+function update(dt) {
+  clock += dt;
+  if (state === 'end') return;
+  stepFlail(dt);
+  ball.pulse = Math.max(0, ball.pulse - dt * 6);
+
+  if (state === 'title') {
+    // The title screen is a doodle pad: fast swings leave ink, so you learn the flail before anything bites.
+    if (ball.speed > KILL_V && ball.paint < 0.25) {
+      if (!stroke) loadPaint(INK, 0.3); else ball.paint = 0.3;
+    }
+    return;
+  }
+
+  core.inv = Math.max(0, core.inv - dt);
+  if (comboT > 0) { comboT -= dt; if (comboT <= 0) combo = 0; }
+
+  const w = WAVES[wave];
+  if (phase === 'intro') { phaseT -= dt; if (phaseT <= 0) phase = 'fight'; }
+  else if (phase === 'fight') {
+    spawnT -= dt;
+    if (queue.length && !enemies.length) spawnT = Math.min(spawnT, 0.15);     // no dead air
+    if (queue.length && spawnT <= 0 && enemies.length < w.cap) { spawnEdge(queue.pop()); spawnT = w.gap * rand(0.7, 1.3); }
+    if (!queue.length && !enemies.length) {
+      phase = 'clear'; phaseT = 1.6; sfxClear();
+      if (lives < 3) { lives++; gainPop = 1; }                                // a finished layer earns a life back
+    }
+  } else {
+    phaseT -= dt;
+    if (phaseT <= 0) { if (wave === WAVES.length - 1) { endGame(true); return; } startWave(wave + 1); }
+  }
+
+  for (const e of enemies) updateEnemy(e, dt);
+  separate();
+  ballHits();
+  if (core.inv <= 0) {
+    for (const e of enemies) {
+      if (e.dead || e.spawnInv > 0) continue;
+      const rr = e.r * 0.8 + 5;
+      if ((e.x - core.x) ** 2 + (e.y - core.y) ** 2 < rr * rr) { hurt(); break; }
+    }
+  }
+  if (state !== 'play') return;
+  if (enemies.some(e => e.dead)) enemies = enemies.filter(e => !e.dead);
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i], dd = Math.exp(-5 * dt);
+    p.vx *= dd; p.vy *= dd; p.x += p.vx * dt; p.y += p.vy * dt;
+    if ((p.life -= dt) <= 0) { landDroplet(p); parts.splice(i, 1); }
+  }
+}
+
+// Effects that run on real time, so they keep moving through hit-stop and slow-mo.
+function updateFx(dt) {
+  trauma = Math.max(0, trauma - dt * 1.9);
+  const kd = Math.exp(-14 * dt); kickX *= kd; kickY *= kd;
+  lifePop = Math.max(0, lifePop - dt * 2.5); gainPop = Math.max(0, gainPop - dt * 2); comboPop = Math.max(0, comboPop - dt * 5);
+  for (let i = floats.length - 1; i >= 0; i--) { const f = floats[i]; f.y -= 38 * dt; if ((f.life -= dt) <= 0) floats.splice(i, 1); }
+  for (let i = rings.length - 1; i >= 0; i--) { const r = rings[i]; r.t += dt; if (r.t >= r.life) rings.splice(i, 1); }
+  if (state === 'end') {
+    endT += dt;
+    for (let i = parts.length - 1; i >= 0; i--) { landDroplet(parts[i]); parts.splice(i, 1); }
+  }
+}
+
+// ───────────────────────────── 8. rendering ─────────────────────────────
+function text(str, x, y, font, color, align = 'center', outline = 5) {
+  ctx.font = font; ctx.textAlign = align; ctx.textBaseline = 'alphabetic'; ctx.lineJoin = 'round';
+  if (outline) { ctx.strokeStyle = PAPER; ctx.lineWidth = outline; ctx.strokeText(str, x, y); }
+  ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+
+// Wobbly closed blob: smooth curve through radially-perturbed points.
+function blobPath(c, r, ph, amp, n) {
+  const px = [], py = [];
+  for (let i = 0; i < n; i++) {
+    const a = i / n * TAU, rr = r * (1 + amp * Math.sin(ph + i * 2.4) + amp * 0.6 * Math.sin(ph * 0.7 + i * 4.1));
+    px.push(Math.cos(a) * rr); py.push(Math.sin(a) * rr);
+  }
+  c.beginPath();
+  c.moveTo((px[n - 1] + px[0]) / 2, (py[n - 1] + py[0]) / 2);
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; c.quadraticCurveTo(px[i], py[i], (px[i] + px[j]) / 2, (py[i] + py[j]) / 2); }
+  c.closePath();
+}
+
+function drawEnemy(e) {
+  const c = ctx, r = e.r;
+  let jx = 0, jy = 0, sx = 1, sy = 1;
+  if (e.type === DART) {
+    sx = 1.3; sy = 0.78;
+    if (e.st === 'aim') { const q = 1 - e.stT / 0.75; sx = 1.3 - 0.4 * q; sy = 0.78 + 0.34 * q; jx = rand(-1, 1) * 2.2 * q; jy = rand(-1, 1) * 2.2 * q; }
+    else if (e.st === 'dash') { sx = 1.75; sy = 0.6; }
+  }
+  const pop = e.type === MINI && e.t < 0.2 ? 0.4 + 0.6 * (e.t / 0.2) : 1;
+  c.save(); c.translate(e.x + jx, e.y + jy);
+  c.fillStyle = 'rgba(40,25,10,0.2)'; c.beginPath(); c.ellipse(4, 6, r * pop, r * 0.94 * pop, 0, 0, TAU); c.fill();
+  c.rotate(Math.atan2(e.type === DART && e.st !== 'seek' ? e.ay : e.fy, e.type === DART && e.st !== 'seek' ? e.ax : e.fx));
+  c.scale(sx * pop, sy * pop);
+  c.lineJoin = 'round'; c.strokeStyle = INK; c.fillStyle = e.flash > 0 ? '#fff' : e.color;
+  if (e.type === SPLIT) {
+    c.beginPath();
+    for (let k = 0; k < 3; k++) { const a = e.t * 0.9 + k * TAU / 3, lx = Math.cos(a) * r * 0.42, ly = Math.sin(a) * r * 0.42; c.moveTo(lx + r * 0.62, ly); c.arc(lx, ly, r * 0.62, 0, TAU); }
+    c.lineWidth = 5; c.stroke(); c.fill();
+  } else {
+    blobPath(c, r, e.t * 3 + e.ph, e.type === BRUTE ? 0.05 : 0.08, e.type === BRUTE ? 12 : 9);
+    c.lineWidth = e.type === BRUTE ? 7 : 5; c.stroke(); c.fill();       // stroke first, fill over: clean outer outline
+  }
+  // eyes (local +x faces the hand)
+  const ex = r * 0.36, ey = r * 0.34, er = Math.max(2.2, r * 0.23);
+  c.fillStyle = '#fff'; c.beginPath(); c.arc(ex, -ey, er, 0, TAU); c.arc(ex, ey, er, 0, TAU); c.fill();
+  c.fillStyle = INK; c.beginPath(); c.arc(ex + er * 0.4, -ey, er * 0.5, 0, TAU); c.arc(ex + er * 0.4, ey, er * 0.5, 0, TAU); c.fill();
+  if (e.type === BRUTE) {
+    c.lineWidth = 3; c.lineCap = 'round'; c.beginPath();
+    c.moveTo(ex + er * 1.5, -ey + er * 0.4); c.lineTo(ex - er * 0.5, -ey - er * 1.5);
+    c.moveTo(ex + er * 1.5, ey - er * 0.4); c.lineTo(ex - er * 0.5, ey + er * 1.5); c.stroke();
+  }
+  c.restore();
+}
+
+function drawFlail() {
+  const c = ctx, heat = clamp((ball.speed - KILL_V * 0.8) / (KILL_V * 0.4), 0, 1);
+  const loaded = ball.paint > 0 && ball.color !== INK;
+  // motion streak
+  if (heat > 0 && hist.length > 2) {
+    c.lineCap = 'round'; c.strokeStyle = loaded ? ball.color : INK;
+    for (let i = hist.length - 1; i > 0; i--) {
+      c.globalAlpha = 0.2 * heat * (1 - i / hist.length);
+      c.lineWidth = BALL_R * 1.9 * (1 - i / hist.length);
+      c.beginPath(); c.moveTo(hist[i].x, hist[i].y); c.lineTo(hist[i - 1].x, hist[i - 1].y); c.stroke();
+    }
+    c.globalAlpha = 1;
+  }
+  // cord (thins as it stretches)
+  const dist = Math.hypot(core.x - ball.x, core.y - ball.y);
+  c.strokeStyle = INK; c.lineCap = 'round'; c.lineWidth = clamp(2.8 - (dist - ROPE) / 110, 1.1, 2.8);
+  c.beginPath(); c.moveTo(core.x, core.y); c.lineTo(ball.x, ball.y); c.stroke();
+  // weight: hollow when harmless, solid ink when lethal
+  const r = BALL_R * (1 + ball.pulse * 0.35);
+  c.fillStyle = 'rgba(40,25,10,0.22)'; c.beginPath(); c.ellipse(ball.x + 4, ball.y + 6, r, r * 0.94, 0, 0, TAU); c.fill();
+  c.beginPath(); c.arc(ball.x, ball.y, r, 0, TAU);
+  c.fillStyle = PAPER; c.fill();
+  c.globalAlpha = heat; c.fillStyle = INK; c.fill(); c.globalAlpha = 1;
+  if (loaded) { c.globalAlpha = Math.min(1, ball.paint * 1.8); c.fillStyle = ball.color; c.fill(); c.globalAlpha = 1; }
+  c.lineWidth = 2.6; c.strokeStyle = INK; c.stroke();
+  c.globalAlpha = 0.45 * heat; c.fillStyle = '#fff'; c.beginPath(); c.arc(ball.x - r * 0.35, ball.y - r * 0.38, r * 0.2, 0, TAU); c.fill(); c.globalAlpha = 1;
+  // pointer ghost, only when the hand is lagging behind it
+  if (Math.hypot(ptr.x - core.x, ptr.y - core.y) > 14) { c.globalAlpha = 0.3; c.fillStyle = INK; c.beginPath(); c.arc(ptr.x, ptr.y, 2, 0, TAU); c.fill(); c.globalAlpha = 1; }
+  // the hand
+  if (core.inv > 0 && Math.sin(clock * 38) > 0) c.globalAlpha = 0.25;
+  c.fillStyle = PAPER; c.beginPath(); c.arc(core.x, core.y, 13, 0, TAU); c.globalAlpha *= 0.7; c.fill(); c.globalAlpha /= 0.7;
+  c.fillStyle = INK; c.beginPath(); c.arc(core.x, core.y, 6, 0, TAU); c.fill();
+  c.lineWidth = 1.6; c.strokeStyle = INK; c.beginPath(); c.arc(core.x, core.y, 11, 0, TAU); c.stroke();
+  c.globalAlpha = 1;
+}
+
+function brushLine(x, y, len, color, p) {   // tapered underline that sweeps in
+  const c = ctx, x0 = x - len / 2, x1 = x0 + len * clamp(p, 0, 1);
+  c.fillStyle = color; c.globalAlpha *= 0.85; c.beginPath();
+  c.moveTo(x0, y); c.quadraticCurveTo((x0 + x1) / 2, y - 5, x1, y); c.quadraticCurveTo((x0 + x1) / 2, y + 4, x0, y); c.fill();
+}
+
+// Layer title card. Drawn under the creatures and the flail so it never hides anything that matters.
+function drawBanner() {
+  const c = ctx;
+  const t = 2.3 - phaseT, a = Math.min(1, t / 0.3) * Math.min(1, phaseT / 0.4), y = H * 0.4 - (1 - Math.min(1, t / 0.3)) * 12;
+  c.globalAlpha = a;
+  text(`L A Y E R   ${ROMAN[wave]}`, W / 2, y - 62, F(14, 'normal'), INK);
+  const col = wave < 7 ? hsl(PIG[wave], -4) : INK;
+  text(NAMES[wave], W / 2, y, F(Math.min(68, W * 0.085)), col, 'center', 8);
+  brushLine(W / 2, y + 22, Math.min(380, W * 0.5), col, t / 0.6);
+  c.globalAlpha = a;
+  if (HINTS[wave]) text(HINTS[wave], W / 2, y + 66, F(Math.min(19, W * 0.03)), INK);
+  c.globalAlpha = 1;
+}
+
+function drawHUD() {
+  const c = ctx;
+  text(`Layer ${ROMAN[wave]} of VIII`, 30, 44, F(21), INK, 'left');
+  text(NAMES[wave].toUpperCase().split('').join(' '), 31, 64, F(11, 'normal'), wave < 7 ? hsl(PIG[wave], -6) : INK, 'left', 4);
+  for (let i = 0; i < 3; i++) {
+    const x = W / 2 + (i - 1) * 28, y = 37, popping = i === lives && lifePop > 0, gained = i === lives - 1 && gainPop > 0;
+    c.beginPath(); c.arc(x, y, 7 + (popping ? lifePop * 9 : gained ? Math.sin(gainPop * Math.PI) * 6 : 0), 0, TAU);
+    c.lineWidth = 5; c.strokeStyle = PAPER; c.stroke();
+    if (i < lives) { c.fillStyle = INK; c.fill(); } else { c.fillStyle = PAPER; c.fill(); c.lineWidth = 1.6; c.strokeStyle = popping ? '#c8382a' : 'rgba(28,24,20,0.45)'; c.stroke(); }
+  }
+  text(fmt(score), W - 30, 46, F(28, 'italic bold'), INK, 'right');
+  if (combo > 1) {
+    const s = 17 + comboPop * 7;
+    text(`×${Math.min(combo, 10)}${combo >= 10 ? ' max' : ''}`, W - 30, 72, F(s), '#b3301f', 'right', 4);
+    c.fillStyle = '#b3301f'; c.fillRect(W - 30 - 60 * (comboT / 1.7), 79, 60 * (comboT / 1.7), 2);
+  }
+  if (phase !== 'intro' && wave === 0 && totalKills === 0) {
+    text(HINTS[0], W / 2, H - 46, F(Math.min(19, W * 0.03)), INK);
+  }
+}
+
+function drawTitle() {
+  const c = ctx, y = H * 0.36, ts = Math.min(98, W * 0.105);
+  text('Action Painting', W / 2, y, F(ts), INK, 'center', 10);
+  brushLine(W / 2, y + ts * 0.3, Math.min(520, W * 0.66), hsl(PIG[1]), 1); c.globalAlpha = 1;
+  text('Swing the weight. Burst the pigments.', W / 2, y + ts * 0.3 + 44, F(Math.min(21, W * 0.033)), INK);
+  text('Don’t let them touch your hand.', W / 2, y + ts * 0.3 + 72, F(Math.min(21, W * 0.033)), INK);
+  c.globalAlpha = 0.7 + 0.3 * Math.sin(clock * 3.2);
+  text('Click or tap to begin', W / 2, H * 0.72, F(24), INK); c.globalAlpha = 1;
+  c.globalAlpha = 0.65;
+  text(`mouse or touch  ·  M mute  ·  P pause${best ? '  ·  best ' + fmt(best) : ''}`, W / 2, H - 34, F(13, 'normal'), INK, 'center', 4);
+  c.globalAlpha = 1;
+}
+
+function drawEnd() {
+  const c = ctx, a = clamp((endT - 0.5) / 0.7, 0, 1);
+  if (a <= 0) return;
+  const t = 24, k = S * DPR;
+  c.globalAlpha = a;
+  c.fillStyle = '#33251a'; c.fillRect(0, 0, W, t); c.fillRect(0, H - t, W, t); c.fillRect(0, 0, t, H); c.fillRect(W - t, 0, t, H);
+  c.lineWidth = 1.5; c.strokeStyle = '#7d5c3b'; c.strokeRect(t - 6, t - 6, W - 2 * t + 12, H - 2 * t + 12);
+  c.lineWidth = 1; c.strokeStyle = '#59402a'; c.strokeRect(5, 5, W - 10, H - 10);
+  c.lineWidth = 4; c.strokeStyle = 'rgba(0,0,0,0.3)'; c.strokeRect(t + 2, t + 2, W - 2 * t - 4, H - 2 * t - 4);
+  // museum placard
+  const pw = Math.min(440, W - 90), ph = 142, px = (W - pw) / 2, py = H - t - 30 - ph + (1 - a) * 18;
+  c.shadowColor = 'rgba(0,0,0,0.4)'; c.shadowBlur = 20 * k; c.shadowOffsetY = 6 * k;
+  c.fillStyle = '#fbf7ee'; c.fillRect(px, py, pw, ph);
+  c.shadowColor = 'transparent'; c.shadowBlur = 0; c.shadowOffsetY = 0;
+  const yr = new Date().getFullYear();
+  text(endTitle, W / 2, py + 40, F(27, 'italic bold'), INK, 'center', 0);
+  const sub = endWin ? `PIGMENT AND INK ON PAPER, ${yr}` : `ABANDONED AT LAYER ${ROMAN[wave]}, ${yr}`;
+  text(sub.split('').join(' '), W / 2, py + 62, F(10.5, 'normal'), 'rgba(28,24,20,0.7)', 'center', 0);
+  text(`${fmt(score)} points${newBest ? '  ·  new best' : best ? '  ·  best ' + fmt(best) : ''}`, W / 2, py + 93, F(17), newBest ? '#b3301f' : INK, 'center', 0);
+  if (endT > 1.2) { c.globalAlpha = a * (0.7 + 0.3 * Math.sin(clock * 3.2)); text(endWin ? 'Click to paint another' : 'Click to start over', W / 2, py + 122, F(15), INK, 'center', 0); }
+  c.globalAlpha = 1;
+}
+
+function render() {
+  const c = ctx, k = S * DPR;
+  const sh = trauma * trauma * 10, ox = (Math.random() - 0.5) * 2 * sh + kickX, oy = (Math.random() - 0.5) * 2 * sh + kickY;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.fillStyle = '#241e19'; c.fillRect(0, 0, cv.width, cv.height);
+  c.drawImage(paint, ox * k, oy * k);                     // the paper itself jolts on the desk
+  c.setTransform(k, 0, 0, k, ox * k, oy * k);
+  drawStroke(c);                                          // wet stroke still being dragged
+  if (state === 'play' && phase === 'intro') drawBanner();
+
+  if (state !== 'end' || endT < 0.5) {
+    const fade = state === 'end' ? 1 - endT / 0.5 : 1;
+    c.globalAlpha = fade;
+    for (const r of rings) { const q = r.t / r.life; c.globalAlpha = (1 - q) * 0.6 * fade; c.lineWidth = 10 * (1 - q) + 1; c.strokeStyle = INK; c.beginPath(); c.arc(r.x, r.y, r.r + (r.max - r.r) * (1 - (1 - q) ** 3), 0, TAU); c.stroke(); }
+    c.globalAlpha = fade;
+    for (const e of enemies) if (e.type === DART && e.st === 'aim') {
+      const locked = e.stT <= 0.2;
+      c.setLineDash([10, 9]); c.lineCap = 'butt'; c.lineWidth = locked ? 3.2 : 2;
+      c.strokeStyle = locked ? 'rgba(190,40,28,0.85)' : 'rgba(28,24,20,0.4)';
+      c.beginPath(); c.moveTo(e.x, e.y); c.lineTo(e.x + e.ax * 430, e.y + e.ay * 430); c.stroke(); c.setLineDash([]);
+    }
+    for (const e of enemies) drawEnemy(e);
+    for (const p of parts) { c.fillStyle = p.color; c.beginPath(); c.arc(p.x, p.y, p.r, 0, TAU); c.fill(); }
+    drawFlail();
+    c.globalAlpha = 1;
+  }
+  for (const f of floats) { c.globalAlpha = clamp(f.life / f.max * 2, 0, 1); text(f.str, f.x, f.y, F(f.size, 'italic bold'), INK, 'center', 4); }
+  c.globalAlpha = 1;
+
+  c.setTransform(k, 0, 0, k, 0, 0);
+  const g = c.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.4, W / 2, H / 2, Math.hypot(W, H) * 0.62);
+  g.addColorStop(0, 'rgba(70,45,20,0)'); g.addColorStop(1, 'rgba(70,45,20,0.2)');
+  c.fillStyle = g; c.fillRect(0, 0, W, H);
+
+  if (state === 'play') drawHUD();
+  else if (state === 'title') drawTitle();
+  else drawEnd();
+
+  if (paused) {
+    c.fillStyle = 'rgba(241,232,214,0.72)'; c.fillRect(0, 0, W, H);
+    text('Paused', W / 2, H / 2 - 6, F(58), INK);
+    text('click to carry on', W / 2, H / 2 + 34, F(19), INK);
+  }
+}
+
+// ───────────────────────────── 9. audio ─────────────────────────────
+// All synthesised. A brushes-and-walking-bass blues runs under the fight, and every kill plays the next
+// note up an F minor pentatonic, so a long combo turns into a vibraphone run over the rhythm section.
+let AC = null, master, sfxBus, musicBus, bassBus, noiseBuf, wGain, wFilt, muted = false;
+let musicOn = false, nextBeat = 0, beatIdx = 0;
+const mtof = m => 440 * Math.pow(2, (m - 69) / 12);
+
+function initAudio() {
+  if (AC) { if (AC.state === 'suspended') AC.resume(); return; }
+  const A = window.AudioContext || window.webkitAudioContext; if (!A) return;
+  try {
+    AC = new A();
+    master = AC.createGain(); master.gain.value = muted ? 0 : 0.85;
+    const comp = AC.createDynamicsCompressor(); master.connect(comp); comp.connect(AC.destination);
+    sfxBus = AC.createGain(); sfxBus.gain.value = 1; sfxBus.connect(master);
+    musicBus = AC.createGain(); musicBus.gain.value = 0.6; musicBus.connect(master);
+    bassBus = AC.createBiquadFilter(); bassBus.type = 'lowpass'; bassBus.frequency.value = 620; bassBus.connect(musicBus);
+    noiseBuf = AC.createBuffer(1, AC.sampleRate * 2, AC.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    // continuous whoosh, driven by the weight's speed
+    const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    wFilt = AC.createBiquadFilter(); wFilt.type = 'bandpass'; wFilt.Q.value = 1.1; wFilt.frequency.value = 400;
+    wGain = AC.createGain(); wGain.gain.value = 0;
+    src.connect(wFilt); wFilt.connect(wGain); wGain.connect(sfxBus); src.start();
+  } catch (e) { AC = null; }
+}
+function env(g, t, peak, dur, atk = 0.004) {
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(peak, t + atk); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+}
+function tone(type, f, t, peak, dur, dest, f2) {
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  env(g, t, peak, dur); o.connect(g); g.connect(dest || sfxBus); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(t, peak, dur, type, freq, q, dest) {
+  const s = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  s.buffer = noiseBuf; f.type = type; f.frequency.value = freq; f.Q.value = q || 0.7;
+  env(g, t, peak, dur, 0.002); s.connect(f); f.connect(g); g.connect(dest || sfxBus);
+  s.start(t, Math.random() * 1.4, dur + 0.1);
+}
+function vibe(m, t, vol = 0.24) { tone('sine', mtof(m), t, vol, 0.95); tone('sine', mtof(m) * 4, t, vol * 0.2, 0.22); tone('triangle', mtof(m) * 2, t, vol * 0.12, 0.4); }
+function whoosh(sp) {
+  if (!AC) return;
+  const t = AC.currentTime, v = clamp((sp - 180) / 1700, 0, 1);
+  const swing = 0.6 + 0.4 * (ball.y - core.y) / (Math.hypot(ball.x - core.x, ball.y - core.y) || 1);
+  wGain.gain.setTargetAtTime(Math.pow(v, 1.5) * 0.15 * swing, t, 0.04);
+  wFilt.frequency.setTargetAtTime(320 + sp * 1.25, t, 0.05);
+}
+
+const SCALE = [65, 68, 70, 72, 75, 77, 80, 82, 84, 87, 89];   // F minor pentatonic, two octaves up from F4
+function sfxKill(c, big) {
+  if (!AC) return; const t = AC.currentTime;
+  noise(t, 0.4 * Math.min(big, 1.6), 0.13 + 0.05 * big, 'lowpass', 2200);
+  tone('sine', 170, t, 0.45, 0.13, sfxBus, 55);
+  vibe(SCALE[c <= 11 ? c - 1 : 6 + (c - 7) % 5], t);            // long combos keep cycling the top octave
+  if (big > 2) { tone('sine', 90, t, 0.6, 0.35, sfxBus, 38); noise(t, 0.3, 0.4, 'lowpass', 700); }
+}
+function sfxThunk() { if (!AC) return; const t = AC.currentTime; tone('triangle', 130, t, 0.45, 0.16, sfxBus, 60); noise(t, 0.25, 0.08, 'bandpass', 900, 1); }
+let lastTick = 0;
+function sfxTick() { if (!AC || AC.currentTime - lastTick < 0.07) return; lastTick = AC.currentTime; noise(lastTick, 0.12, 0.04, 'bandpass', 1500, 2); }
+function sfxDash() { if (!AC) return; const t = AC.currentTime; noise(t, 0.22, 0.3, 'bandpass', 1800, 2.5); tone('sawtooth', 520, t, 0.05, 0.25, sfxBus, 180); }
+function sfxHurt() { if (!AC) return; const t = AC.currentTime; tone('sine', 140, t, 0.8, 0.5, sfxBus, 36); noise(t, 0.5, 0.35, 'lowpass', 900); tone('square', 233, t, 0.06, 0.3, sfxBus, 110); }
+function sfxClear() { if (!AC) return; const t = AC.currentTime; vibe(72, t + 0.05, 0.2); vibe(77, t + 0.17, 0.2); vibe(81, t + 0.29, 0.2); }
+function sfxWin() { if (!AC) return; const t = AC.currentTime + 0.25; [53, 65, 69, 72, 74, 79, 84].forEach((m, i) => vibe(m, t + i * 0.1, 0.22)); tone('triangle', mtof(41), t, 0.4, 2.2, bassBus); }
+function sfxLose() { if (!AC) return; const t = AC.currentTime + 0.3; [72, 68, 65, 63].forEach((m, i) => vibe(m, t + i * 0.22, 0.2)); tone('triangle', mtof(37), t + 0.88, 0.4, 1.8, bassBus); }
+
+// 12-bar blues in F. Roots as MIDI notes; bar 9 is the minor ii chord.
+const PROG = [41, 46, 41, 41, 46, 46, 41, 50, 43, 48, 41, 48];
+function scheduleBeat(i, t, spb) {
+  const bar = (i >> 2) % 12, beat = i & 3, root = PROG[bar], third = bar === 8 ? 3 : 4;
+  // Walking bass: root on 1, chord tones through the middle, chromatic approach into the next bar on 4.
+  let n = beat === 0 ? root
+        : beat === 1 ? root + (Math.random() < 0.5 ? third : 2)
+        : beat === 2 ? root + (Math.random() < 0.7 ? 7 : third)
+        : PROG[(bar + 1) % 12] + (Math.random() < 0.5 ? 1 : -1);
+  while (n > 53) n -= 12; while (n < 36) n += 12;
+  const f = mtof(n);
+  tone('triangle', f, t, 0.5, spb * 0.92, bassBus); tone('sine', f, t, 0.3, spb * 0.8, bassBus);
+  // Brushes: ding, ding-a, ding, ding-a, with the hi-hat closing on 2 and 4.
+  noise(t, 0.085, 0.2, 'highpass', 6500, 0.7, musicBus);
+  if (beat & 1) { noise(t + spb * 2 / 3, 0.05, 0.12, 'highpass', 6500, 0.7, musicBus); noise(t, 0.11, 0.05, 'bandpass', 3800, 1.5, musicBus); }
+}
+function music() {
+  if (!AC || !musicOn || AC.state !== 'running') return;
+  const now = AC.currentTime, spb = 60 / (148 + wave * 6);     // tempo creeps up each layer
+  if (nextBeat < now) nextBeat = now + 0.06;
+  while (nextBeat < now + 0.18) { scheduleBeat(beatIdx++, nextBeat, spb); nextBeat += spb; }
+}
+
+// ───────────────────────────── main loop ─────────────────────────────
+let last = performance.now(), acc = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  const rdt = Math.min((now - last) / 1000, 0.05); last = now;
+  if (!paused) {
+    let gdt = rdt;
+    if (hitstop > 0) { hitstop -= rdt; gdt = 0; }            // freeze-frame on impact
+    else if (slow > 0) { slow -= rdt; gdt = rdt * 0.3; }      // slow-mo on a layer's last kill
+    acc += gdt;
+    while (acc >= STEP) { update(STEP); acc -= STEP; }
+    updateFx(rdt);
+    whoosh(state === 'end' ? 0 : ball.speed);
+    music();
+  }
+  render();
+}
+
+resize();
+core.x = ptr.x = W / 2; core.y = ptr.y = H * 0.56; ball.x = core.x; ball.y = core.y + ROPE; hist = [];
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
